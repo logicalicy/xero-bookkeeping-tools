@@ -1,4 +1,4 @@
-# AI model configuration for xero-expense-audit
+# AI model settings for the expense audit
 # Adjust models here without touching code.
 
 # Anthropic text model for expense triage and field suggestions

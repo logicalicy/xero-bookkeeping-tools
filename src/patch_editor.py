@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from decimal import Decimal
 
 
 def merge_patch(base: dict, delta: dict) -> dict:
@@ -35,7 +36,7 @@ def merge_patch(base: dict, delta: dict) -> dict:
     return result
 
 
-def apply_instruction(bill: dict, patch: dict, instruction: str) -> dict:
+def apply_instruction(bill: dict, patch: dict, instruction: str, *, complete=None) -> dict:
     """Interpret a natural-language edit instruction and return the updated patch."""
     if re.fullmatch(
         r"(?:clear|remove)\s+(?:the\s+)?(?:(?:bill|invoice)\s+)?reference[.!]?",
@@ -52,17 +53,17 @@ def apply_instruction(bill: dict, patch: dict, instruction: str) -> dict:
         "Contact": bill.get("Contact", {}).get("Name"),
         "LineItems": [
             {
-                "Description": l.get("Description"),
-                "AccountCode": l.get("AccountCode"),
-                "TaxType": l.get("TaxType"),
+                "Description": line.get("Description"),
+                "AccountCode": line.get("AccountCode"),
+                "TaxType": line.get("TaxType"),
             }
-            for l in bill.get("LineItems", [])
+            for line in bill.get("LineItems", [])
         ],
         "DueDate": bill.get("DueDate"),
         "Reference": bill.get("Reference"),
     }, indent=2, default=str)
 
-    response_text = complete_prompt(
+    response_text = (complete or complete_prompt)(
         max_tokens=512,
         instructions="""You are a Xero bill patch editor. The current patch already contains auto-computed corrections. The user is REFINING that patch — return ONLY the fields the user explicitly asked to change, as a JSON dict (a delta patch).
 Xero field names: Contact (dict with ContactID+Name), LineItems (list of dicts with Description, AccountCode, TaxType, Quantity, UnitAmount), DueDate, Reference.
@@ -74,5 +75,5 @@ Hard rules:
         prompt=f"Current patch:\n{current_patch_str}\n\nBill context:\n{bill_summary}\n\nInstruction: {instruction}",
     )
     raw = _extract_json(response_text)
-    delta = json.loads(raw)
+    delta = json.loads(raw, parse_float=Decimal)
     return merge_patch(patch, delta)

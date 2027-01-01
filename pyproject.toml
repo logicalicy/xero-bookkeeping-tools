@@ -1,7 +1,7 @@
 [project]
-name = "xero-expense-audit"
+name = "xero-bookkeeping-tools"
 version = "0.1.0"
-description = "Xero expense validation with deterministic rules and optional AI assistance"
+description = "Audit expenses and prepare sales and payout fee drafts in Xero"
 requires-python = ">=3.12"
 dependencies = [
   "xero-python>=6.0.0",
@@ -14,10 +14,14 @@ dependencies = [
   "tabulate>=0.9.0",
   "pypdf>=4.0.0",
   "questionary>=2.1.1",
+  "langgraph>=1.0,<2",
+  "langgraph-checkpoint-sqlite>=3.0,<4",
 ]
 
 [dependency-groups]
 dev = ["pytest>=8.0.0", "pytest-httpx>=0.30.0"]
+
+eval = ["langsmith>=0.4,<1"]
 
 [build-system]
 requires = ["hatchling"]

@@ -16,13 +16,16 @@ def register(cli: click.Group, load_audit_config) -> None:
     """Register the setup-auth command on the CLI group."""
 
     @cli.command("setup-auth")
-    def setup_auth():
+    @click.option("--sales", is_flag=True, help="Include permission to create sales journal drafts.")
+    def setup_auth(sales: bool):
         """One-time browser login — saves refresh token + tenant ID to .env."""
         import urllib.parse
         import webbrowser
-        from http.server import HTTPServer, BaseHTTPRequestHandler
-        from ..xero_auth import exchange_code_for_tokens, get_tenant_id
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
         from dotenv import set_key
+
+        from ..xero_auth import exchange_code_for_tokens, get_tenant_id
 
         client_id = os.environ.get("XERO_CLIENT_ID")
         client_secret = os.environ.get("XERO_CLIENT_SECRET")
@@ -30,14 +33,15 @@ def register(cli: click.Group, load_audit_config) -> None:
             console.print("[red]XERO_CLIENT_ID and XERO_CLIENT_SECRET must be set in .env first.[/red]")
             sys.exit(1)
 
-        REDIRECT_URI = "http://localhost:8080/callback"
-        SCOPES = " ".join([
+        redirect_uri = "http://localhost:8080/callback"
+        scopes = " ".join([
             "accounting.banktransactions",
             "accounting.invoices",
             "accounting.payments",
             "accounting.contacts",
             "accounting.settings",
             "accounting.attachments",
+            *(["accounting.manualjournals"] if sales else []),
             "openid",
             "profile",
             "email",
@@ -49,8 +53,8 @@ def register(cli: click.Group, load_audit_config) -> None:
             + urllib.parse.urlencode({
                 "response_type": "code",
                 "client_id": client_id,
-                "redirect_uri": REDIRECT_URI,
-                "scope": SCOPES,
+                "redirect_uri": redirect_uri,
+                "scope": scopes,
                 "state": "xero-expense-audit",
             })
         )
@@ -80,7 +84,7 @@ def register(cli: click.Group, load_audit_config) -> None:
 
         console.print("\n[bold]Xero OAuth Setup[/bold]")
         console.print("Opening browser for Xero login...")
-        console.print(f"  Redirect URI: [cyan]{REDIRECT_URI}[/cyan]")
+        console.print(f"  Redirect URI: [cyan]{redirect_uri}[/cyan]")
         console.print("  (Make sure this is added to your app's redirect URIs in developer.xero.com)\n")
 
         webbrowser.open(auth_url)
@@ -93,7 +97,7 @@ def register(cli: click.Group, load_audit_config) -> None:
             sys.exit(1)
 
         console.print("  ✓ Got auth code. Exchanging for tokens...")
-        tokens = exchange_code_for_tokens(result["code"], REDIRECT_URI)
+        tokens = exchange_code_for_tokens(result["code"], redirect_uri)
 
         access_token = tokens["access_token"]
         refresh_token = tokens["refresh_token"]
@@ -108,7 +112,7 @@ def register(cli: click.Group, load_audit_config) -> None:
         set_key(env_path, "XERO_REFRESH_TOKEN", refresh_token)
         set_key(env_path, "XERO_TENANT_ID", tenant_id)
 
-        console.print(f"\n[green]✅ Auth complete![/green]")
+        console.print("\n[green]✅ Auth complete![/green]")
         console.print(f"  Tenant ID:     [cyan]{tenant_id}[/cyan]")
-        console.print(f"  Refresh token: saved to .env")
-        console.print(f"\nRun [bold]uv run audit.py run[/bold] when ready.")
+        console.print("  Refresh token: saved to .env")
+        console.print("\nRun [bold]uv run audit.py run[/bold] when ready.")

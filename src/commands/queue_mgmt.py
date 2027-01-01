@@ -15,7 +15,7 @@ def register(cli: click.Group, load_audit_config) -> None:
     @cli.command()
     def status():
         """Show queue summary."""
-        from ..queue import list_pending, _load
+        from ..queue import _load
 
         all_items = _load()
         pending = [i for i in all_items if i["approved"] is None]
@@ -48,8 +48,8 @@ def register(cli: click.Group, load_audit_config) -> None:
 
         RECORD_ID: Xero BankTransactionID or InvoiceID.
         """
-        from ..skiplist import skip_record
         from ..queue import _load as load_queue
+        from ..skiplist import skip_record
 
         ref = record_id[:8]
         for item in load_queue():

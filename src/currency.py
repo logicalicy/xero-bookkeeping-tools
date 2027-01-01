@@ -17,15 +17,28 @@ import io
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 
 logger = logging.getLogger(__name__)
 
-BASE_CURRENCY = os.environ.get("BASE_CURRENCY", "GBP")
 ECB_API = "https://data-api.ecb.europa.eu/service/data/EXR"
+
+
+def organisation_base_currency() -> str:
+    """Use an explicit override or read the connected Xero organisation."""
+    from . import xero_client
+
+    code = os.environ.get("BASE_CURRENCY", "").strip()
+    if not code:
+        organisations = xero_client.get("Organisation").get("Organisations", [])
+        if len(organisations) == 1:
+            code = (organisations[0].get("BaseCurrency") or "").strip()
+    if len(code) != 3 or not code.isascii() or not code.isalpha():
+        raise ValueError("Set BASE_CURRENCY to your Xero organisation's three-letter currency code.")
+    return code.upper()
 
 
 # ECB rate fetch — returns rate + raw CSV bytes as evidence.
@@ -42,7 +55,7 @@ def _parse_xero_date(xero_date: str | None) -> str | None:
     if not m:
         return None
     ts = int(m.group(1)) / 1000
-    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
 
 
 def _fetch_ecb_series(currency: str, date: str | None = None) -> tuple[float, bytes]:
@@ -52,10 +65,9 @@ def _fetch_ecb_series(currency: str, date: str | None = None) -> tuple[float, by
     up to 7 days to find the nearest published rate.
     Returns (rate_vs_eur, csv_bytes).
     """
-    from datetime import date as date_cls, timedelta
-    import re
+    from datetime import timedelta
 
-    target = datetime.strptime(date, "%Y-%m-%d").date() if date else datetime.now(timezone.utc).date()
+    target = datetime.strptime(date, "%Y-%m-%d").date() if date else datetime.now(UTC).date()
 
     for days_back in range(8):  # try target date, then up to 7 days back
         candidate = target - timedelta(days=days_back)
@@ -82,7 +94,7 @@ def _fetch_ecb_series(currency: str, date: str | None = None) -> tuple[float, by
 
 def get_ecb_rate_and_csv(
     from_currency: str,
-    to_currency: str = BASE_CURRENCY,
+    to_currency: str,
     bill_date: str | None = None,
 ) -> tuple[float, str, bytes]:
     """
@@ -98,8 +110,8 @@ def get_ecb_rate_and_csv(
     to_currency = to_currency.upper()
 
     if from_currency == to_currency:
-        dummy = f"DATE,FROM,TO,RATE\n{datetime.now(timezone.utc).date().isoformat()},{from_currency},{to_currency},1.0\n"
-        return 1.0, datetime.now(timezone.utc).date().isoformat(), dummy.encode()
+        dummy = f"DATE,FROM,TO,RATE\n{datetime.now(UTC).date().isoformat()},{from_currency},{to_currency},1.0\n"
+        return 1.0, datetime.now(UTC).date().isoformat(), dummy.encode()
 
     if from_currency == "EUR":
         to_per_eur, to_csv = _fetch_ecb_series(to_currency, date=bill_date)
@@ -137,7 +149,7 @@ def get_ecb_rate_and_csv(
 def _latest_date_from_csv(csv_bytes: bytes) -> str:
     reader = csv.DictReader(io.StringIO(csv_bytes.decode("utf-8")))
     rows = list(reader)
-    return rows[-1]["TIME_PERIOD"] if rows else datetime.now(timezone.utc).date().isoformat()
+    return rows[-1]["TIME_PERIOD"] if rows else datetime.now(UTC).date().isoformat()
 
 
 # Currency extraction from attachment.

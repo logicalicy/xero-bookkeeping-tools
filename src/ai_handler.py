@@ -155,13 +155,13 @@ def get_ai_suggestions(result: ValidationResult, record: dict, chart_of_accounts
             "currency": record.get("CurrencyCode", ""),
             "line_items": [
                 {
-                    "description": l.get("Description", ""),
-                    "account_code": l.get("AccountCode", ""),
-                    "tax_type": l.get("TaxType", ""),
-                    "quantity": l.get("Quantity"),
-                    "unit_amount": l.get("UnitAmount"),
+                    "description": line.get("Description", ""),
+                    "account_code": line.get("AccountCode", ""),
+                    "tax_type": line.get("TaxType", ""),
+                    "quantity": line.get("Quantity"),
+                    "unit_amount": line.get("UnitAmount"),
                 }
-                for l in record.get("LineItems", [])
+                for line in record.get("LineItems", [])
             ],
         },
         "issues": [

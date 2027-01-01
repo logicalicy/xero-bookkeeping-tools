@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from src.fix_bills import edit_proposal
 from src.patch_editor import apply_instruction, merge_patch
+from src.reference_data_loader import ReferenceData
 
 
 def test_null_delta_preserves_base_value():
@@ -55,3 +57,12 @@ def test_explicitly_clear_a_pending_reference_edit(monkeypatch, instruction):
     patch = {"Reference": "INV-1", "DueDate": "2026-01-01"}
 
     assert apply_instruction({}, patch, instruction) == {"Reference": "", "DueDate": "2026-01-01"}
+
+
+def test_model_line_edit_preserves_the_decimal_in_its_reply(monkeypatch):
+    answer = '{"LineItems":[{"UnitAmount":90071992547409.93}]}'
+    monkeypatch.setattr("src.ai_handler.complete_prompt", lambda **_: answer)
+
+    edit = edit_proposal({"LineItems": [{}]}, {}, "Change the unit price.", ReferenceData())
+
+    assert edit["LineItems"] == [{"UnitAmount": "90071992547409.93"}]

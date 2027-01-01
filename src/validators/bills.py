@@ -3,8 +3,11 @@ Deterministic validators for Bills (ACCPAY invoices — includes email-parsed re
 """
 
 from __future__ import annotations
-import yaml
+
 from pathlib import Path
+
+import yaml
+
 from ..reference_data_loader import ReferenceData
 from ..skiplist import is_skipped
 from .base import Issue, Severity, ValidationResult
@@ -43,10 +46,10 @@ def validate_bills(
             ))
 
         # No contact/supplier assigned.
-        _PLACEHOLDER_NAMES = {"no contact", "unknown", ""}
+        placeholder_names = {"no contact", "unknown", ""}
         contact = bill.get("Contact", {})
         contact_name = (contact.get("Name") or "").strip().lower()
-        if not contact.get("ContactID") or contact_name in _PLACEHOLDER_NAMES:
+        if not contact.get("ContactID") or contact_name in placeholder_names:
             issues.append(Issue(
                 code="MISSING_SUPPLIER",
                 severity=Severity.FLAG,
@@ -129,7 +132,7 @@ def validate_bills(
                 code="ZERO_AMOUNT",
                 severity=Severity.FLAG,
                 message=(
-                    "Bill total is £0.00 — amount likely missing or incorrectly entered."
+                    "The bill total is zero. Verify the amount in Xero."
                     if total == 0.0
                     else "One or more line items have no amount set."
                 ),

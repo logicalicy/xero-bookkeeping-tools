@@ -10,7 +10,6 @@ from click.testing import CliRunner
 
 from src.validators.base import ValidationResult
 
-
 OPENAI_URL = "https://api.openai.com/v1/responses"
 
 
