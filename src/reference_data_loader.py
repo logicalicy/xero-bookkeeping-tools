@@ -4,7 +4,9 @@ Cached in memory per run; refreshed at start of each audit.
 """
 
 from __future__ import annotations
+
 from dataclasses import dataclass, field
+
 from .xero_client import get
 
 

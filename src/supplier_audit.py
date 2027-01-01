@@ -5,12 +5,7 @@ from most recent bills.
 
 from __future__ import annotations
 
-import logging
-
-from .xero_client import put
 from .reference_data_loader import ReferenceData
-
-logger = logging.getLogger(__name__)
 
 
 def run_supplier_audit(
@@ -71,13 +66,3 @@ def run_supplier_audit(
                 })
 
     return results
-
-
-def push_supplier_fix(contact_id: str, field: str, value: str) -> bool:
-    """PUT a single field update to a Xero contact. Returns True on success."""
-    try:
-        put(f"Contacts/{contact_id}", {field: value})
-        return True
-    except Exception:
-        logger.exception("push_supplier_fix failed for contact %s", contact_id)
-        return False

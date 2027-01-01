@@ -3,14 +3,16 @@ Base validation result types and shared helpers.
 """
 
 from __future__ import annotations
+
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
 
-class Severity(str, Enum):
+# Preserve Enum's string representation for existing callers.
+class Severity(str, Enum):  # noqa: UP042
     FLAG = "FLAG"           # needs human review
-    AUTO_FIX = "AUTO_FIX"  # deterministic fix available (only applied if CORRECTION_MODE=auto)
+    AUTO_FIX = "AUTO_FIX"  # deterministic fix available for review
     INFO = "INFO"           # soft warning
 
 

@@ -2,6 +2,10 @@
 __pycache__/
 *.pyc
 .env
+.local/
 queue.json
 audit-state.json
 uv.lock
+.audit-state/
+queue.json.lock
+.queue-*

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime, timedelta, UTC
+from datetime import UTC, datetime, timedelta
 
 import click
 from rich.console import Console
 from rich.table import Table
 
 from ..constants import DRAFT
+from ..supplier_audit import run_supplier_audit
 
 console = Console()
 
@@ -18,7 +19,7 @@ def _xero_date_str(xero_date: str) -> str:
     """Convert Xero /Date(timestamp)/ to readable YYYY-MM-DD string."""
     try:
         ts = int(xero_date.strip("/Date()").split("+")[0].split("-")[0])
-        return datetime.utcfromtimestamp(ts / 1000).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(ts / 1000, UTC).strftime("%Y-%m-%d")
     except Exception:
         return "—"
 
@@ -34,15 +35,13 @@ def register(cli: click.Group, load_audit_config) -> None:
         help="Lookback window (days) to audit.",
     )
     @click.option("--no-ai", is_flag=True, help="Skip AI suggestions (deterministic only).")
-    @click.option("--auto-correct", is_flag=True, help="Auto-correct fixable issues via strategy chains.")
-    @click.option("--fix-suppliers", is_flag=True, help="Auto-fix missing supplier defaults.")
-    def run(days: int, no_ai: bool, auto_correct: bool, fix_suppliers: bool):
+    def run(days: int, no_ai: bool):
         """Fetch expenses from Xero and run validation."""
+        from ..queue import enqueue
         from ..reference_data_loader import load_reference_data
         from ..xero_client import paginate
-        from ..queue import enqueue
 
-        console.rule("[bold blue]Xero Expense Audit")
+        console.rule("[bold blue]Expense audit")
         console.print(f"  Auditing last [bold]{days}[/bold] days...")
 
         console.print("  Loading reference data (CoA, tax rates, contacts)...")
@@ -69,10 +68,6 @@ def register(cli: click.Group, load_audit_config) -> None:
         all_results = validate_bills(bills, ref)
         console.print(f"  ✓ {len(all_results)} records flagged")
 
-        if not all_results:
-            console.print("\n[green]✅ All clear — no issues found.[/green]")
-            return
-
         if not no_ai and all_results:
             from ..ai_handler import get_ai_suggestions
 
@@ -89,29 +84,12 @@ def register(cli: click.Group, load_audit_config) -> None:
             console.print("  ✓ AI triage complete")
 
         audit_cfg = load_audit_config()
-        if auto_correct:
-            from ..fix_bills import apply_fixes, push_fix
-            with_fx_evidence = audit_cfg.get("fx", {}).get("include_evidence", True)
-            records_by_id_fix = {b["InvoiceID"]: b for b in bills}
-            corrected = 0
-            for result in all_results:
-                bill = records_by_id_fix.get(result.record_id, {})
-                patch = apply_fixes(bill, result.issues, ref, audit_cfg)
-                if patch:
-                    ok = push_fix(result.record_id, patch, bill, with_fx_evidence=with_fx_evidence)
-                    if ok:
-                        corrected += 1
-                        console.print(f"  ✓ Auto-corrected {result.record_ref}: {', '.join(patch.keys())}")
-                    else:
-                        console.print(f"  ✗ Failed to push fix for {result.record_ref}")
-            console.print(f"  ✓ {corrected} bill(s) auto-corrected")
-
         for result in all_results:
             enqueue(result, result.ai_suggestions)
-        console.print(f"  ✓ {len(all_results)} records added to queue")
+        if all_results:
+            console.print(f"  ✓ {len(all_results)} records added to queue")
 
         if audit_cfg.get("supplier_audit", {}).get("enabled"):
-            from ..supplier_audit import run_supplier_audit, push_supplier_fix
             supplier_issues = run_supplier_audit(ref, bills, audit_cfg)
             if supplier_issues:
                 s_table = Table(title="Supplier Issues", show_lines=True)
@@ -123,13 +101,12 @@ def register(cli: click.Group, load_audit_config) -> None:
                     s_table.add_row(si["contact_name"], si["field"], si["inferred_value"], si["source_bill_ref"])
                 console.print(s_table)
 
-                if fix_suppliers:
-                    for si in supplier_issues:
-                        ok = push_supplier_fix(si["contact_id"], si["field"], si["inferred_value"])
-                        status_str = "[green]✓[/green]" if ok else "[red]✗[/red]"
-                        console.print(f"  {status_str} {si['contact_name']}.{si['field']} = {si['inferred_value']}")
             else:
                 console.print("  ✓ No supplier defaults missing")
+
+        if not all_results:
+            console.print("\n[green]✅ No bill issues to queue.[/green]")
+            return
 
         meta_by_id = {}
         for b in bills:

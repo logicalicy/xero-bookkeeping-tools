@@ -3,10 +3,13 @@ Deterministic validators for BankTransactions (bank feed items).
 """
 
 from __future__ import annotations
-import yaml
-from pathlib import Path
-from datetime import datetime, timedelta
+
 from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
 from ..reference_data_loader import ReferenceData
 from ..skiplist import is_skipped
 from .base import Issue, Severity, ValidationResult
@@ -66,8 +69,6 @@ def validate_bank_transactions(
                     suggested_value=None,
                 ))
             elif code:
-                acct = ref.accounts[code]
-                acct_type = acct.get("Type", "")
                 # Check tax rate makes sense for account type.
                 tax_name = line.get("TaxType", "")
                 if tax_name in rules.get("invalid_expense_tax_rates", []):

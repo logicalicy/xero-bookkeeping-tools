@@ -7,9 +7,10 @@ as long as the audit runs at least once every 60 days.
 
 import os
 import time
+from pathlib import Path
+
 import httpx
 from dotenv import load_dotenv, set_key
-from pathlib import Path
 
 load_dotenv()
 

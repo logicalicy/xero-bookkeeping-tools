@@ -3,17 +3,43 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime, timedelta, UTC
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import click
+import httpx
 import questionary
 from rich.console import Console
 from rich.rule import Rule
 from rich.table import Table
 
 from ..constants import AUTHORISED
+from ..currency import _parse_xero_date
+from ..interactive_resolve import money
 
 console = Console()
+
+
+def _account(config: dict) -> tuple[str, str]:
+    loan = config.get("director_loan", {})
+    code = str(loan.get("account_code") or "").strip()
+    if not code:
+        raise click.ClickException("Set director_loan.account_code to your Xero account code in config/xero.config.json.")
+    return code, loan.get("account_name") or "Directors Loan Account"
+
+
+def _currency_code(invoice: dict) -> str:
+    code = invoice.get("CurrencyCode")
+    if not isinstance(code, str) or not code.strip():
+        raise click.ClickException("Xero did not return a currency for a bill or payment. Check the record in Xero.")
+    return code.strip()
+
+
+def _reported_amount(value, field: str) -> Decimal:
+    try:
+        return money(value)
+    except ValueError:
+        raise click.ClickException(f"Xero did not return a valid {field} amount. Check the record in Xero.") from None
 
 
 def register(cli: click.Group, load_audit_config) -> None:
@@ -28,251 +54,127 @@ def register(cli: click.Group, load_audit_config) -> None:
     )
     @click.option("--dry-run", is_flag=True, help="Show what would happen without writing to Xero.")
     def mark_as_director_loan_payment(days: int, dry_run: bool):
-        """Mark authorised bills as paid from the Directors Loan Account.
+        """Select authorised bills and record verified personal payments."""
+        from .. import xero_client
+        from .review import open_review, run_review
 
-        Fetches AUTHORISED bills, lets you pick one or more, then posts a Xero
-        Payment for each using the bill's invoice date and the Directors Loan Account.
-        You'll be prompted to override the payment date before confirming.
-        """
-        import re as _re
-        import datetime as _dt
-        from ..xero_client import get as xero_get, post as xero_post
-
-        loan_cfg = load_audit_config().get("director_loan", {})
-        DIRECTORS_LOAN_CODE = loan_cfg.get("account_code", "835")
-        DIRECTORS_LOAN_NAME = loan_cfg.get("account_name", "Directors Loan Account")
-
-        def _parse_date(raw: str) -> str:
-            """Convert Xero /Date(timestamp)/ to YYYY-MM-DD string."""
-            if not raw:
-                return ""
-            m = _re.match(r"/Date\((\d+)", raw)
-            if m:
-                return _dt.datetime.fromtimestamp(int(m.group(1)) / 1000, tz=_dt.timezone.utc).strftime("%Y-%m-%d")
-            return ""
-
-        console.print(f"\n[bold]Fetching authorised bills (last {days} days)...[/bold]")
-        since = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%d")
-        xero_date = since.replace("-", ",")
-
+        _account(load_audit_config())
+        since = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y,%m,%d")
         try:
-            data = xero_get(
-                "Invoices",
-                params={
-                    "where": f'Type=="ACCPAY" AND Date>=DateTime({xero_date}) AND Status=="{AUTHORISED}"',
-                    "order": "Date DESC",
-                    "page": 1,
-                    "unitdp": 4,
-                },
-            )
-        except Exception as exc:
-            console.print(f"[red]Failed to fetch bills: {exc}[/red]")
-            return
-
-        bills = data.get("Invoices", [])
+            bills = [bill for bill in xero_client.paginate("Invoices", "Invoices", params={
+                "where": f'Type=="ACCPAY" AND Date>=DateTime({since}) AND Status=="{AUTHORISED}"',
+                "order": "Date DESC", "unitdp": 4,
+            }) if bill.get("AmountDue") is not None and money(bill["AmountDue"]) > 0]
+        except (ValueError, KeyError) as exc:
+            raise click.ClickException(str(exc)) from None
+        except (httpx.HTTPError, RuntimeError):
+            raise click.ClickException("Could not fetch authorised bills from Xero. Check the connection and retry.") from None
         if not bills:
-            console.print("[yellow]No authorised bills found in the last {days} days.[/yellow]")
+            click.echo("No authorised bills with outstanding balances.")
             return
-
-        choices = []
-        for idx, b in enumerate(bills, 1):
-            date_str = _parse_date(b.get("Date", "")) or "—"
-            supplier = (b.get("Contact", {}).get("Name", "—") or "—")[:30]
-            currency = b.get("CurrencyCode", "")
-            amount_due = b.get("AmountDue", b.get("Total", ""))
-            ref = (b.get("InvoiceNumber") or b.get("Reference") or "")[:24]
-            label = f"{idx:>2}.  {date_str}  {supplier:<30}  {currency} {amount_due:<10}  {ref}"
-            choices.append(questionary.Choice(title=label, value=idx - 1))
-
-        selected_indices = questionary.checkbox(
-            "Select bills to mark as paid (↑↓ navigate, Space toggle, Enter confirm):",
-            choices=choices,
-        ).ask()
-
-        if selected_indices is None:
+        choices = [questionary.Choice(
+            title=f"{bill.get('Contact', {}).get('Name', '')!r} · {_currency_code(bill)} {bill['AmountDue']}",
+            value=bill["InvoiceID"],
+        ) for bill in bills]
+        selected = questionary.checkbox("Select bills to review for personal payment:", choices=choices).ask()
+        if not selected:
             return
-        if not selected_indices:
-            console.print("[yellow]No bills selected — nothing to do.[/yellow]")
-            return
-
-        toggles: set[int] = set(selected_indices)
-        selected_bills = [bills[i] for i in sorted(toggles)]
-
-        console.print(f"\n[bold]{len(selected_bills)} bill(s) selected:[/bold]")
-
-        bill_payment_dates: dict[str, str] = {}
-        total_gbp = 0.0
-
-        for b in selected_bills:
-            invoice_id = b["InvoiceID"]
-            invoice_date = _parse_date(b.get("Date", "")) or "unknown"
-            bill_payment_dates[invoice_id] = invoice_date
-
-            supplier = b.get("Contact", {}).get("Name", "—")[:36]
-            currency = b.get("CurrencyCode", "GBP")
-            amount_due = float(b.get("AmountDue") or b.get("Total") or 0)
-            if currency == "GBP":
-                total_gbp += amount_due
-            console.print(f"  • {supplier:<36}  {currency} {amount_due:>10.2f}  date: {invoice_date}")
-
-        if total_gbp:
-            console.print(f"\n  [bold]GBP total: £{total_gbp:,.2f}[/bold]")
-
-        console.print(f"  Payment account: [cyan]{DIRECTORS_LOAN_CODE} — {DIRECTORS_LOAN_NAME}[/cyan]")
-        console.print("  Payment dates: each bill's invoice date (shown above)")
-
-        override = click.prompt(
-            "\n  Override payment date for all selected bills? (YYYY-MM-DD, or leave blank to keep per-bill dates)",
-            default="",
-            show_default=False,
-        ).strip()
-
-        if override:
-            try:
-                _dt.datetime.strptime(override, "%Y-%m-%d")
-                for invoice_id in bill_payment_dates:
-                    bill_payment_dates[invoice_id] = override
-                console.print(f"  [green]✓ All payments will be dated {override}[/green]")
-            except ValueError:
-                console.print("  [yellow]Invalid date format (expected YYYY-MM-DD) — keeping per-bill invoice dates.[/yellow]")
-
-        console.print()
-        if dry_run:
-            console.print("[dim]Dry run — nothing will be written to Xero.[/dim]")
-
-        confirm = click.prompt(
-            f"  Mark {len(selected_bills)} bill(s) as paid from {DIRECTORS_LOAN_CODE} - {DIRECTORS_LOAN_NAME}? [y/n]",
-            default="n",
-        ).strip().lower()
-
-        if confirm not in ("y", "yes"):
-            console.print("  Aborted.")
-            return
-
-        console.print()
-        success_count = 0
-        failed_count = 0
-
-        for b in selected_bills:
-            invoice_id = b["InvoiceID"]
-            supplier = b.get("Contact", {}).get("Name", "—")
-            currency = b.get("CurrencyCode", "GBP")
-            amount_due = float(b.get("AmountDue") or b.get("Total") or 0)
-            payment_date = bill_payment_dates[invoice_id]
-
-            if not payment_date or payment_date == "unknown":
-                console.print(f"  [red]✗[/red] {supplier} — cannot determine payment date, skipping.")
-                failed_count += 1
-                continue
-
-            if dry_run:
-                console.print(f"  [dim]Dry run — would pay: {supplier} {currency} {amount_due:.2f} on {payment_date} from {DIRECTORS_LOAN_CODE}[/dim]")
-                success_count += 1
-                continue
-
-            try:
-                xero_post("Payments", {
-                    "Invoice": {"InvoiceID": invoice_id},
-                    "Account": {"Code": DIRECTORS_LOAN_CODE},
-                    "Date": payment_date,
-                    "Amount": amount_due,
-                })
-                console.print(f"  [green]✓[/green] {supplier} — {currency} {amount_due:.2f} paid on {payment_date}")
-                success_count += 1
-            except Exception as exc:
-                console.print(f"  [red]✗[/red] {supplier} — failed: {exc}")
-                failed_count += 1
-
-        console.print()
-        if failed_count:
-            console.print(f"[yellow]Done. {success_count} paid, {failed_count} failed.[/yellow]")
-        else:
-            console.print(f"[green]✅ {success_count} bill(s) marked as paid from {DIRECTORS_LOAN_CODE} — {DIRECTORS_LOAN_NAME}.[/green]")
+        with open_review(load_audit_config, dry_run) as workflow:
+            for invoice in selected:
+                if run_review(workflow, invoice, "payment", False) == "quit":
+                    return
 
     @cli.command("director-loan-balance")
     @click.option("--days", default=365, show_default=True, help="Days back to look for director loan payments.")
     def loan_balance(days: int):
         """Show Directors Loan Account balance — payments made vs. bills still outstanding."""
-        import re as _re
-        import datetime as _dt
-        from ..xero_client import get as xero_get
+        from .. import xero_client
+        from ..currency import organisation_base_currency
 
-        loan_cfg = load_audit_config().get("director_loan", {})
-        DIRECTORS_LOAN_CODE = loan_cfg.get("account_code", "835")
-        DIRECTORS_LOAN_NAME = loan_cfg.get("account_name", "Directors Loan Account")
+        directors_loan_code, directors_loan_name = _account(load_audit_config())
 
         def _parse_date(raw: str) -> str:
-            if not raw:
-                return ""
-            m = _re.match(r"/Date\((\d+)", raw)
-            if m:
-                return _dt.datetime.fromtimestamp(int(m.group(1)) / 1000, tz=_dt.timezone.utc).strftime("%Y-%m-%d")
-            return ""
-
-        def _amount(val) -> float:
-            try:
-                return float(val or 0)
-            except (TypeError, ValueError):
-                return 0.0
+            return _parse_xero_date(raw) or (raw or "")[:10]
 
         console.print()
 
-        console.print(f"[bold]Fetching payments from {DIRECTORS_LOAN_CODE} – {DIRECTORS_LOAN_NAME}...[/bold]")
+        console.print(f"[bold]Fetching payments from {directors_loan_code} – {directors_loan_name}...[/bold]")
         since = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%d")
         xero_date = since.replace("-", ",")
 
         try:
-            payments_data = xero_get(
-                "Payments",
+            payments = list(xero_client.paginate(
+                "Payments", "Payments",
                 params={
-                    "where": f'Account.Code=="{DIRECTORS_LOAN_CODE}" AND Date>=DateTime({xero_date}) AND Status=="{AUTHORISED}"',
+                    "where": f'Account.Code=="{directors_loan_code}" AND Date>=DateTime({xero_date}) AND Status=="{AUTHORISED}"',
                     "order": "Date DESC",
                 },
-            )
-        except Exception as exc:
-            console.print(f"[red]Failed to fetch payments: {exc}[/red]")
-            return
+            ))
+        except ValueError:
+            raise click.ClickException("Xero returned an invalid payments response. Check the records.") from None
+        except (httpx.HTTPError, RuntimeError):
+            raise click.ClickException("Could not fetch payments from Xero. Check the connection and retry.") from None
 
-        payments = payments_data.get("Payments", [])
-        paid_total = sum(_amount(p.get("Amount")) for p in payments)
+        paid_totals: dict[str, Decimal] = {}
+        account_totals: dict[str, Decimal] = {}
 
         console.print("[bold]Fetching outstanding authorised bills...[/bold]")
         try:
-            bills_data = xero_get(
-                "Invoices",
+            bills = list(xero_client.paginate(
+                "Invoices", "Invoices",
                 params={
                     "where": f'Type=="ACCPAY" AND Status=="{AUTHORISED}"',
                     "order": "Date DESC",
                     "unitdp": 4,
                 },
-            )
-        except Exception as exc:
-            console.print(f"[red]Failed to fetch bills: {exc}[/red]")
-            return
+            ))
+        except ValueError:
+            raise click.ClickException("Xero returned an invalid bills response. Check the records.") from None
+        except (httpx.HTTPError, RuntimeError):
+            raise click.ClickException("Could not fetch authorised bills from Xero. Check the connection and retry.") from None
 
-        outstanding_bills = [b for b in bills_data.get("Invoices", []) if _amount(b.get("AmountDue")) > 0]
-        outstanding_total = sum(_amount(b.get("AmountDue")) for b in outstanding_bills)
+        outstanding_bills = [b for b in bills if _reported_amount(b.get("AmountDue"), "outstanding bill") > 0]
+        outstanding_totals: dict[str, Decimal] = {}
 
         console.print()
 
         if payments:
+            base_currency = None
             pay_table = Table(show_header=True, header_style="bold cyan", box=None, padding=(0, 1))
             pay_table.add_column("Date", width=12)
             pay_table.add_column("Supplier", min_width=28)
             pay_table.add_column("Amount", justify="right", width=12)
+            pay_table.add_column("DLA amount", justify="right", width=12)
             for p in payments:
                 invoice = (p.get("Invoice") or {})
                 supplier = (invoice.get("Contact") or {}).get("Name") or "—"
+                amount = _reported_amount(p.get("Amount"), "payment")
+                currency = _currency_code(invoice)
+                paid_totals[currency] = paid_totals.get(currency, Decimal(0)) + amount
+                bank_display = "Unavailable"
+                account_currency = (p.get("Account") or {}).get("CurrencyCode")
+                if not account_currency:
+                    if base_currency is None:
+                        base_currency = organisation_base_currency()
+                    account_currency = base_currency
+                account_currency = _currency_code({"CurrencyCode": account_currency})
+                if p.get("BankAmount") is not None:
+                    bank_amount = _reported_amount(p["BankAmount"], "account-currency payment")
+                else:
+                    bank_amount = amount if account_currency == currency else None
+                if bank_amount is not None:
+                    account_totals[account_currency] = account_totals.get(account_currency, Decimal(0)) + bank_amount
+                    bank_display = f"{account_currency} {bank_amount:,.2f}"
                 pay_table.add_row(
                     _parse_date(p.get("Date", "")) or "—",
                     supplier[:40],
-                    f"£{_amount(p.get('Amount')):,.2f}",
+                    f"{currency} {amount:,.2f}",
+                    bank_display,
                 )
-            console.print(f"[bold green]Payments from {DIRECTORS_LOAN_CODE} (last {days} days)[/bold green]")
+            console.print(f"[bold green]Payments from {directors_loan_code} (last {days} days)[/bold green]")
             console.print(pay_table)
-            console.print(f"  [bold]Total paid:          £{paid_total:>10,.2f}[/bold]\n")
         else:
-            console.print(f"[dim]No payments posted from {DIRECTORS_LOAN_CODE} in the last {days} days.[/dim]\n")
+            console.print(f"[dim]No payments posted from {directors_loan_code} in the last {days} days.[/dim]\n")
 
         if outstanding_bills:
             bill_table = Table(show_header=True, header_style="bold cyan", box=None, padding=(0, 1))
@@ -281,23 +183,28 @@ def register(cli: click.Group, load_audit_config) -> None:
             bill_table.add_column("Amount due", justify="right", width=12)
             bill_table.add_column("Ref", width=24)
             for b in outstanding_bills:
+                amount = _reported_amount(b["AmountDue"], "outstanding bill")
+                currency = _currency_code(b)
+                outstanding_totals[currency] = outstanding_totals.get(currency, Decimal(0)) + amount
                 bill_table.add_row(
                     _parse_date(b.get("Date", "")) or "—",
                     (b.get("Contact", {}).get("Name", "—") or "—")[:40],
-                    f"£{_amount(b.get('AmountDue')):,.2f}",
+                    f"{currency} {amount:,.2f}",
                     (b.get("InvoiceNumber") or b.get("Reference") or "")[:24],
                 )
             console.print("[bold yellow]Outstanding authorised bills (unpaid)[/bold yellow]")
             console.print(bill_table)
-            console.print(f"  [bold]Total outstanding:   £{outstanding_total:>10,.2f}[/bold]\n")
         else:
             console.print("[green]No outstanding authorised bills.[/green]\n")
 
-        console.print(Rule(style="dim"))
-        console.print(f"  Paid from {DIRECTORS_LOAN_CODE} (last {days}d):    £{paid_total:>10,.2f}")
-        console.print(f"  Still outstanding:              £{outstanding_total:>10,.2f}")
-        net = paid_total - outstanding_total
-        sign = "+" if net >= 0 else ""
-        colour = "green" if net >= 0 else "yellow"
-        console.print(f"  [bold {colour}]Net:[/bold {colour}]                            [{colour}]£{sign}{net:>10,.2f}[/{colour}]")
+        for code in sorted(paid_totals.keys() | outstanding_totals.keys()):
+            console.print(Rule(f"{code} totals", style="dim"))
+            paid = paid_totals.get(code, Decimal(0))
+            outstanding = outstanding_totals.get(code, Decimal(0))
+            console.print(f"  Paid from {directors_loan_code} (last {days}d): {paid:,.2f}")
+            console.print(f"  Still outstanding: {outstanding:,.2f}")
+            if code in account_totals:
+                console.print(f"  Recorded DLA account-currency payments: {account_totals[code]:,.2f}")
+        for code in sorted(account_totals.keys() - (paid_totals.keys() | outstanding_totals.keys())):
+            console.print(f"  {code} recorded DLA account-currency payments: {account_totals[code]:,.2f}")
         console.print()
